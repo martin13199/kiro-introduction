@@ -2,700 +2,686 @@
 
 ## Overview
 
-Flappy Kiro is a browser-based retro endless-scroller game delivered as a self-contained set of static files (HTML, CSS, ES6 JavaScript modules, and assets). There are no server-side dependencies; the entire game runs inside a single browser tab using the HTML5 Canvas 2D API.
+Flappy Kiro is a browser-based retro endless scroller built entirely with vanilla HTML5, CSS, and JavaScript. There are no build tools, no frameworks, and no server-side dependencies — the game ships as a handful of files opened directly in a browser or served from any static host.
 
-The player guides "Kiro", a white ghost sprite, through an infinite series of pipe obstacles. Gravity pulls Kiro downward and each input event (spacebar / click / tap) fires an upward velocity impulse. Pipes scroll left at an accelerating speed; the gap between pipe pairs shrinks progressively, making the game harder over time. A persistent high score is maintained via `localStorage`.
+The player controls Kiro, a white ghost character, by tapping/clicking/pressing space to flap upward through gaps in scrolling vertical pipes. The game uses a fixed logical resolution of 480×640 pixels scaled to fit the viewport, delta-time physics for frame-rate independence, and progressive difficulty driven by score thresholds.
 
-**Key design goals:**
-
-- Frame-rate independence via delta-time physics (semi-implicit Euler).
-- Strict separation of concerns: each subsystem defined in the requirements glossary maps to a dedicated ES6 module.
-- A single `requestAnimationFrame` game loop — no `setInterval`, no async work per frame.
-- Graceful degradation when assets are missing (no crash, console error only).
-- Pure-function cores for physics, collision, and scoring so they can be unit- and property-tested without a DOM.
+This document covers the full technical design: module architecture, data models, the game loop, the physics and collision subsystems, rendering pipeline, audio, and the correctness properties that guide property-based testing.
 
 ---
 
 ## Architecture
 
+### Technology Constraints
+
+- HTML5 Canvas as the sole rendering surface
+- ES6 modules via `<script type="module">` — no bundler
+- No external JavaScript dependencies
+- All assets are static files in `assets/`
+
 ### File Structure
 
 ```
-index.html
-assets/
-  ghosty.png
-  jump.wav
-  game_over.wav
-src/
-  main.js            ← entry point; wires everything together, starts the loop
-  constants.js       ← all named constants in one place
-  stateMachine.js    ← State_Machine
-  assetLoader.js     ← Asset_Loader
-  physics.js         ← Physics_Engine (pure functions)
-  inputHandler.js    ← Input_Handler
-  obstacleManager.js ← Obstacle_Manager
-  collisionDetector.js ← Collision_Detector (pure functions)
-  scoreManager.js    ← Score_Manager
-  audioManager.js    ← Audio_Manager
-  particleSystem.js  ← Particle_System
-  cloudSystem.js     ← Cloud_System
-  renderer.js        ← Renderer
+/
+├── index.html                  # Canvas element + module entry point
+├── config.json                 # All numerical tuning constants (single source of truth)
+├── assets/
+│   ├── ghosty.png              # Kiro sprite
+│   ├── jump.wav                # Flap / score sound
+│   └── game_over.wav           # Collision sound
+└── js/
+    ├── config.js               # Loads config.json, validates, re-exports named constants
+    ├── assets.js               # Asset_Loader: preloads images and audio
+    ├── game.js                 # Top-level orchestrator, rAF loop, State_Machine
+    ├── physics.js              # Physics_Engine: gravity, flap, delta-time integration
+    ├── input.js                # Input_Handler: keyboard, mouse, touch → game actions
+    ├── obstacles.js            # Obstacle_Manager: pipe spawning, scrolling, difficulty
+    ├── collision.js            # Collision_Detector: circle-vs-rect, boundary checks
+    ├── score.js                # Score_Manager: scoring, localStorage persistence
+    ├── audio.js                # Audio_Manager: HTMLAudioElement, clone-for-overlap
+    ├── particles.js            # Particle_System: pool-based emitter, lifetime/fade
+    ├── clouds.js               # Cloud_System: two parallax layers, wrap-around
+    └── renderer.js             # Renderer: all canvas drawing, screen shake, popups, flash
 ```
 
-`index.html` is minimal: one `<canvas>` element, one `<script type="module" src="src/main.js">`.
-
-### High-Level Dependency Graph
+### Module Dependency Graph
 
 ```mermaid
 graph TD
-  main --> stateMachine
-  main --> assetLoader
-  main --> inputHandler
-  main --> physics
-  main --> obstacleManager
-  main --> collisionDetector
-  main --> scoreManager
-  main --> audioManager
-  main --> particleSystem
-  main --> cloudSystem
-  main --> renderer
-
-  inputHandler --> stateMachine
-  inputHandler --> physics
-
-  collisionDetector --> stateMachine
-  collisionDetector --> physics
-
-  scoreManager --> obstacleManager
-
-  renderer --> cloudSystem
-  renderer --> obstacleManager
-  renderer --> particleSystem
-  renderer --> scoreManager
+    index.html --> game.js
+    game.js --> config.js
+    game.js --> assets.js
+    game.js --> physics.js
+    game.js --> input.js
+    game.js --> obstacles.js
+    game.js --> collision.js
+    game.js --> score.js
+    game.js --> audio.js
+    game.js --> particles.js
+    game.js --> clouds.js
+    game.js --> renderer.js
+    config.js --> config.json
 ```
 
-### Game Loop
+`game.js` is the single orchestrator. Every other module is a pure-logic subsystem that receives its inputs as arguments and returns or mutates its own state objects. No module imports from another module except `config.js` — all cross-subsystem communication flows through `game.js`.
+
+### State Machine
 
 ```mermaid
-sequenceDiagram
-  participant rAF as requestAnimationFrame
-  participant loop as main.js loop
-  participant phys as Physics_Engine
-  participant obs as Obstacle_Manager
-  participant cloud as Cloud_System
-  participant part as Particle_System
-  participant col as Collision_Detector
-  participant score as Score_Manager
-  participant rend as Renderer
-
-  rAF->>loop: timestamp
-  loop->>loop: deltaTime = min(ts - prevTs, MAX_DELTA_TIME)
-  loop->>phys: update(kiro, dt)
-  loop->>obs: update(pipes, dt, score)
-  loop->>cloud: update(clouds, dt)
-  loop->>part: update(particles, dt)
-  loop->>col: test(kiro, pipes, canvas) → hit?
-  alt hit
-    loop->>loop: transition → Game_Over_State
-  end
-  loop->>score: checkPassedPipes(kiro, pipes)
-  loop->>rend: render(state, kiro, pipes, clouds, particles, score)
-  loop->>rAF: schedule next frame
+stateDiagram-v2
+    [*] --> start
+    start --> playing : Flap_Action
+    playing --> game_over : Collision detected
+    game_over --> start : Flap_Action (triggers full reset)
 ```
+
+Only these three transitions are permitted. The State_Machine is implemented as a plain string enum in `game.js` with explicit transition guards.
 
 ---
 
 ## Components and Interfaces
 
-### constants.js
-
-All named constants are defined here and imported wherever needed.
+### `config.js` — Asset_Loader-adjacent configuration
 
 ```js
-// Physics
-export const GRAVITY            = 1500;   // px/s²
-export const FLAP_VELOCITY      = -550;   // px/s  (negative = upward)
-export const TERMINAL_VELOCITY  = 600;    // px/s  (positive = downward)
-export const MAX_DELTA_TIME     = 100;    // ms
-
-// Canvas / resolution
-export const LOGICAL_WIDTH      = 480;    // px
-export const LOGICAL_HEIGHT     = 640;    // px
-export const SCORE_BAR_HEIGHT   = 40;     // px
-
-// Obstacles
-export const PIPE_SPEED_INITIAL    = 200; // px/s
-export const PIPE_SPEED_INCREMENT  = 20;  // px/s per threshold
-export const MAX_PIPE_SPEED        = 400; // px/s
-export const PIPE_SPACING          = 220; // px (left-edge to left-edge)
-export const PIPE_WIDTH            = 52;  // px
-export const PIPE_CAP_HEIGHT       = 22;  // px
-export const PIPE_CAP_OVERHANG     = 8;   // px extra width per side
-export const GAP_SIZE_INITIAL      = 160; // px
-export const GAP_SIZE_DECREMENT    = 10;  // px per threshold
-export const MIN_GAP_SIZE          = 100; // px
-export const DIFFICULTY_THRESHOLD  = 5;   // score points between increases
-
-// Clouds
-export const CLOUD_SPEED_BACKGROUND = 20; // px/s
-export const CLOUD_SPEED_FOREGROUND = 50; // px/s
-
-// Particles
-export const PARTICLE_LIFETIME     = 500; // ms
-export const PARTICLE_COUNT_MAX    = 80;
-
-// Screen shake
-export const SHAKE_DURATION        = 350; // ms
-export const SHAKE_MAGNITUDE       = 8;   // px max offset
-
-// Score pop-up
-export const SCORE_POPUP_DURATION  = 700; // ms
-
-// Collision shrink (makes bounding box slightly smaller than sprite for fairness)
-export const KIRO_BBOX_SHRINK      = 6;   // px inset on each side
+// Exported interface
+export const GRAVITY, FLAP_VELOCITY, TERMINAL_VELOCITY,
+             PIPE_SPEED, PIPE_SPEED_INCREMENT, MAX_PIPE_SPEED,
+             PIPE_SPACING, GAP_SIZE, MIN_GAP_SIZE, GAP_SIZE_DECREMENT,
+             DIFFICULTY_THRESHOLDS,
+             CLOUD_SPEED_BACKGROUND, CLOUD_SPEED_FOREGROUND,
+             MAX_DELTA_TIME,
+             LOGICAL_WIDTH, LOGICAL_HEIGHT, SCORE_BAR_HEIGHT,
+             KIRO_SPRITE_SIZE, KIRO_HITBOX_RADIUS,
+             PIPE_WIDTH, PIPE_CAP_WIDTH, PIPE_CAP_HEIGHT,
+             SCREEN_SHAKE_DURATION, SCREEN_SHAKE_MAGNITUDE,
+             SCORE_POPUP_DURATION,
+             PARTICLE_LIFETIME, PARTICLES_PER_FRAME, PARTICLE_SPEED,
+             CLOUD_COUNT_BACKGROUND, CLOUD_COUNT_FOREGROUND
 ```
 
-### stateMachine.js
+On load, `config.js` fetches `config.json` using the Fetch API. If the response is not OK or JSON parsing fails, it throws and the `Asset_Loader` catches the error, logs it, and halts initialisation.
+
+### `assets.js` — Asset_Loader
 
 ```js
-// States
-export const STATE = { START: 'start', PLAYING: 'playing', GAME_OVER: 'game_over' };
-
-// Valid transitions
-const TRANSITIONS = {
-  [STATE.START]:     [STATE.PLAYING],
-  [STATE.PLAYING]:   [STATE.GAME_OVER],
-  [STATE.GAME_OVER]: [STATE.START],
-};
-
-export class StateMachine {
-  constructor() { this.current = STATE.START; }
-  transition(next) { /* validates against TRANSITIONS, throws if invalid */ }
-  is(state) { return this.current === state; }
-}
+// Public interface
+export async function loadAssets(): Promise<{ kiroSprite: HTMLImageElement, jumpSound: HTMLAudioElement, gameOverSound: HTMLAudioElement }>
 ```
 
-### assetLoader.js
+Uses `Promise.allSettled` so that a single failed asset does not crash the loader. Fulfilled assets are returned; rejected assets are logged to `console.error` and replaced with `null`. All downstream consumers must null-check before using an asset.
+
+### `physics.js` — Physics_Engine
 
 ```js
-export async function loadAssets() {
-  // Returns { images: { ghosty }, sounds: { jump, gameOver } }
-  // Each asset is loaded with try/catch; failures are console.error'd and
-  // the slot is set to null so the rest of the game can null-check gracefully.
-}
+// Public interface
+export function createKiroState(x, y): KiroState
+export function applyGravity(kiro: KiroState, dt: number): void      // mutates kiro.vy
+export function applyFlap(kiro: KiroState): void                      // sets kiro.vy = FLAP_VELOCITY
+export function integratePosition(kiro: KiroState, dt: number): void  // mutates kiro.y
+export function updateRotation(kiro: KiroState): void                 // mutates kiro.rotation
+export function resetKiro(kiro: KiroState): void                      // resets to initial spawn position
 ```
 
-### physics.js (pure functions)
+All functions are pure mutations on the `KiroState` object. No internal state is kept in the module.
+
+### `input.js` — Input_Handler
 
 ```js
-// Semi-implicit Euler: update velocity first, then integrate position.
-export function applyGravity(kiro, dt) {
-  // kiro.vy += GRAVITY * (dt / 1000)
-  // kiro.vy = min(kiro.vy, TERMINAL_VELOCITY)
-}
-
-export function applyFlap(kiro) {
-  // kiro.vy = FLAP_VELOCITY
-}
-
-export function integratePosition(kiro, dt) {
-  // kiro.y += kiro.vy * (dt / 1000)
-}
-
-export function computeRotation(vy) {
-  // maps vy ∈ [-FLAP_VELOCITY, TERMINAL_VELOCITY] → rotation angle in radians
-  // nose-up (negative angle) when vy < 0, nose-down (positive) when vy > 0
-}
+// Public interface
+export function createInputHandler(onFlap: () => void): InputHandler
+export function destroyInputHandler(handler: InputHandler): void
 ```
 
-The pure-function design means physics logic can be tested without a canvas or DOM.
+The handler attaches event listeners on construction and removes them on destruction. It tracks key-down/key-up state per key to suppress repeated flaps while held. The `onFlap` callback is called once per unique press event.
 
-### inputHandler.js
+### `obstacles.js` — Obstacle_Manager
 
 ```js
-export class InputHandler {
-  constructor(stateMachine, onFlap) { /* attach keydown, mousedown, touchstart */ }
-  // keydown: only fires onFlap on first keydown (tracks held keys by code)
-  // keyup: clears the held-key record
-  // mousedown / touchstart: always fire onFlap once
-  // onFlap checks state: START → triggers state transition
-  //                      PLAYING → calls physics.applyFlap
-  //                      GAME_OVER → triggers state transition
-  destroy() { /* remove all listeners */ }
-}
+// Public interface
+export function createObstacleManager(): ObstacleManager
+export function updateObstacles(mgr: ObstacleManager, dt: number): void
+export function checkScoring(mgr: ObstacleManager, kiroX: number, onScore: () => void): void
+export function applyDifficulty(mgr: ObstacleManager, score: number): boolean  // returns true if difficulty changed
+export function resetObstacles(mgr: ObstacleManager): void
 ```
 
-### obstacleManager.js
+### `collision.js` — Collision_Detector
 
 ```js
-export class ObstacleManager {
-  constructor() {
-    this.pipes = [];           // PipePair[]
-    this.pipeSpeed = PIPE_SPEED_INITIAL;
-    this.gapSize   = GAP_SIZE_INITIAL;
-  }
-  reset() { /* clear pipes, reset speed and gap */ }
-  update(dt, score) { /* move pipes, despawn off-screen, spawn if gap exceeded,
-                          apply difficulty changes at thresholds */ }
-  applyDifficulty(score) { /* increase pipeSpeed, decrease gapSize at thresholds */ }
-}
+// Public interface
+export function circleVsRect(cx, cy, radius, rect: {left, top, right, bottom}): boolean
+export function checkPipeCollision(kiro: KiroState, pipes: PipePair[]): boolean
+export function checkBoundaryCollision(kiro: KiroState): boolean
 ```
 
-### collisionDetector.js (pure functions)
+All functions are stateless pure functions — ideal targets for property-based testing.
+
+### `score.js` — Score_Manager
 
 ```js
-export function aabbOverlap(a, b) {
-  // returns true if rectangles {x,y,w,h} intersect
-}
-
-export function testKiroPipes(kiro, pipes) {
-  // returns true if kiro's shrunk AABB overlaps any pipe segment AABB
-}
-
-export function testKiroBoundaries(kiro, canvasHeight, scoreBarHeight) {
-  // returns true if kiro's AABB goes above y=0 or below (canvasHeight - scoreBarHeight)
-}
+// Public interface
+export function createScoreManager(): ScoreManager
+export function incrementScore(mgr: ScoreManager): void
+export function resetScore(mgr: ScoreManager): void
+export function getScore(mgr: ScoreManager): number
+export function getHighScore(mgr: ScoreManager): number
 ```
 
-### scoreManager.js
+Reads from `localStorage` on construction; writes on every high-score update.
+
+### `audio.js` — Audio_Manager
 
 ```js
-export class ScoreManager {
-  constructor() {
-    this.score = 0;
-    this.highScore = parseInt(localStorage.getItem('flappyKiroHigh') || '0', 10);
-  }
-  increment() { /* score++, update highScore if needed, persist to localStorage */ }
-  reset() { /* score = 0, highScore retained */ }
-  checkPassedPipes(kiro, pipes) { /* marks pipe as scored when kiro centre passes gap centre */ }
-}
+// Public interface
+export function createAudioManager(assets): AudioManager
+export function playJump(mgr: AudioManager): void
+export function playScore(mgr: AudioManager): void
+export function playGameOver(mgr: AudioManager): void
+export function startMusic(mgr: AudioManager): void
+export function stopMusic(mgr: AudioManager): void
 ```
 
-### audioManager.js
+All play calls are wrapped in `try/catch` to absorb browser autoplay restrictions and missing assets.
+
+### `particles.js` — Particle_System
 
 ```js
-export class AudioManager {
-  // Uses HTMLAudioElement.cloneNode(true).play() pattern to allow overlapping sounds.
-  playFlap()     { /* clone jump.wav, play */ }
-  playScore()    { /* clone jump.wav at higher playbackRate, play */ }
-  playGameOver() { /* clone game_over.wav, play */ }
-  startMusic()   { /* loop bgm if asset present, else no-op */ }
-  stopMusic()    { /* pause and reset bgm */ }
-}
+// Public interface
+export function createParticleSystem(poolSize: number): ParticleSystem
+export function spawnParticles(sys: ParticleSystem, kiro: KiroState, count: number): void
+export function updateParticles(sys: ParticleSystem, dt: number): void
+export function getActiveParticles(sys: ParticleSystem): Particle[]
+export function clearParticles(sys: ParticleSystem): void
 ```
 
-### particleSystem.js
+Uses a fixed-size pool array. Dead particles (life ≤ 0) are reused first; if the pool is exhausted the spawn is a no-op.
+
+### `clouds.js` — Cloud_System
 
 ```js
-export class ParticleSystem {
-  constructor() { this.pool = []; }  // pre-allocated Particle objects
-  spawn(x, y, kiroVy) { /* activate a pooled particle, set initial velocity */ }
-  update(dt) { /* advance each particle, decrement life, deactivate at 0 */ }
-  active() { /* returns iterable of live Particle objects */ }
-}
+// Public interface
+export function createCloudSystem(): CloudSystem
+export function updateClouds(sys: CloudSystem, dt: number): void
+export function resetClouds(sys: CloudSystem): void
 ```
 
-### cloudSystem.js
+Initialises background and foreground cloud arrays on construction with randomised blob shapes. Update mutates x positions and wraps clouds that move off screen.
+
+### `renderer.js` — Renderer
 
 ```js
-export class CloudSystem {
-  constructor() { this.clouds = []; /* seed with initial cloud positions */ }
-  update(dt) { /* move each cloud by its layer speed × dt, wrap when off left edge */ }
-}
+// Public interface
+export function createRenderer(canvas: HTMLCanvasElement): Renderer
+export function render(r: Renderer, state: RenderState): void
+export function startScreenShake(r: Renderer): void
+export function addScorePopup(r: Renderer, x: number, y: number): void
+export function triggerDifficultyFlash(r: Renderer): void
+export function resizeCanvas(r: Renderer): void
 ```
 
-### renderer.js
-
-```js
-export class Renderer {
-  constructor(canvas, assets) { /* store ctx, assets, init shake state */ }
-  resize(viewportW, viewportH) { /* compute scale and letterbox offsets */ }
-  render(state, kiro, pipes, clouds, particles, scoreManager, effects) {
-    // 1. Save + apply scale/letterbox transform
-    // 2. Apply screen shake offset (if active)
-    // 3. Draw background texture
-    // 4. Draw CLOUD_LAYER_BACKGROUND clouds
-    // 5. Draw CLOUD_LAYER_FOREGROUND clouds
-    // 6. Draw pipes (body + cap, green fill + sketchy outline)
-    // 7. Draw Kiro sprite (rotated around centre)
-    // 8. Draw particles
-    // 9. Draw Score_Bar
-    // 10. Draw score pop-up animations
-    // 11. Draw difficulty flash overlay
-    // 12. Draw state overlays (start prompt / game-over overlay)
-    // 13. Restore transform
-  }
-}
-```
+`RenderState` is a plain object assembled by `game.js` each frame, containing all the data the renderer needs without coupling it to the individual subsystem modules.
 
 ---
 
 ## Data Models
 
-### Kiro
+### `KiroState`
 
 ```js
 {
-  x:        Number,  // horizontal centre, fixed at LOGICAL_WIDTH * 0.25
-  y:        Number,  // vertical centre, pixels from top
-  vy:       Number,  // vertical velocity, px/s (positive = downward)
-  rotation: Number,  // radians; derived from vy each frame by computeRotation()
-  width:    Number,  // sprite display width (e.g. 40px)
-  height:   Number,  // sprite display height (e.g. 40px)
+  x: number,          // horizontal centre (pixels, logical coords)
+  y: number,          // vertical centre (pixels, logical coords)
+  vy: number,         // vertical velocity (pixels/second, positive = downward)
+  rotation: number    // sprite rotation in degrees
 }
 ```
 
-Kiro's `x` is constant during gameplay; only `y` and `vy` are mutated by the physics engine.
-
-### PipePair
+### `PipePair`
 
 ```js
 {
-  x:       Number,   // left edge of pipe body, px
-  gapY:    Number,   // vertical centre of gap, px from top
-  gapSize: Number,   // total vertical pixel height of gap (copy of GAP_SIZE at spawn time)
-  scored:  Boolean,  // true once Kiro's centre has passed the gap centre
+  x: number,          // left edge of the pipe pair (pixels)
+  gapY: number,       // vertical centre of the gap (pixels)
+  gapSize: number,    // height of the gap at time of spawn (pixels)
+  width: number,      // pipe body width (= PIPE_WIDTH from config)
+  scored: boolean     // true once Kiro has passed this pair
 }
 ```
 
-Derived geometry (computed on read, not stored):
+Top pipe AABB: `{ left: x, top: 0, right: x + width, bottom: gapY - gapSize/2 }`  
+Bottom pipe AABB: `{ left: x, top: gapY + gapSize/2, right: x + width, bottom: LOGICAL_HEIGHT - SCORE_BAR_HEIGHT }`
 
-```
-topPipe    = { x, y: 0,            w: PIPE_WIDTH, h: gapY - gapSize/2 }
-bottomPipe = { x, y: gapY+gapSize/2, w: PIPE_WIDTH, h: LOGICAL_HEIGHT - SCORE_BAR_HEIGHT - (gapY+gapSize/2) }
-topCap     = { x: x - PIPE_CAP_OVERHANG, y: topPipe.h - PIPE_CAP_HEIGHT,    w: PIPE_WIDTH + 2*PIPE_CAP_OVERHANG, h: PIPE_CAP_HEIGHT }
-bottomCap  = { x: x - PIPE_CAP_OVERHANG, y: gapY + gapSize/2,               w: PIPE_WIDTH + 2*PIPE_CAP_OVERHANG, h: PIPE_CAP_HEIGHT }
-```
-
-### Cloud
+### `Cloud`
 
 ```js
 {
-  x:      Number,   // left edge, px
-  y:      Number,   // top edge, px
-  layer:  'background' | 'foreground',
-  width:  Number,   // px
-  height: Number,   // px
-  alpha:  Number,   // 0.3 – 0.7, set at spawn
-  blobs:  Array<{dx, dy, rx, ry}>,  // ellipse offsets for sketchy shape
+  x: number,          // x position of the cloud anchor (pixels)
+  y: number,          // y position of the cloud anchor (pixels)
+  layer: 'background' | 'foreground',
+  blobs: [{ dx: number, dy: number, rx: number, ry: number }],  // ellipse offsets + radii
+  alpha: number,      // 0–1, set at spawn (0.3–0.6 range for semi-transparency)
+  speed: number       // pixels/second (= CLOUD_SPEED_BACKGROUND or FOREGROUND)
 }
 ```
 
-### Particle
+### `Particle`
 
 ```js
 {
-  active:  Boolean,
-  x:       Number,  // px
-  y:       Number,  // px
-  vx:      Number,  // px/s
-  vy:      Number,  // px/s
-  life:    Number,  // ms remaining
-  maxLife: Number,  // ms at spawn (used to compute alpha = life/maxLife)
-  size:    Number,  // px radius
+  x: number,
+  y: number,
+  vx: number,         // horizontal velocity (pixels/second)
+  vy: number,         // vertical velocity (pixels/second)
+  life: number,       // remaining lifetime in milliseconds
+  maxLife: number,    // initial lifetime (= PARTICLE_LIFETIME from config)
+  size: number,       // radius in pixels
+  color: string       // CSS colour string
 }
 ```
 
-### ScorePopup
+Alpha at render time: `life / maxLife` (1.0 when fresh, 0.0 when dead).
+
+### `ScorePopup`
 
 ```js
 {
-  x:    Number,  // px, origin near score bar or Kiro
-  y:    Number,  // px, animates upward
-  life: Number,  // ms remaining
+  x: number,          // spawn x (near Kiro or Score_Bar)
+  y: number,          // spawn y
+  value: number,      // integer displayed (always 1 for score events)
+  life: number,       // remaining lifetime (ms)
+  maxLife: number     // = SCORE_POPUP_DURATION
 }
 ```
 
-### ShakeState
+### `GameState` (enum)
+
+```js
+const GameState = {
+  START: 'start',
+  PLAYING: 'playing',
+  GAME_OVER: 'game-over'
+}
+```
+
+### `ObstacleManager` (internal shape)
 
 ```js
 {
-  active:    Boolean,
-  remaining: Number,  // ms left in shake
-  offsetX:   Number,  // current frame random offset
-  offsetY:   Number,
+  pipes: PipePair[],
+  currentPipeSpeed: number,
+  currentGapSize: number,
+  nextDifficultyIndex: number   // index into DIFFICULTY_THRESHOLDS
+}
+```
+
+### `RenderState` (assembled each frame by game.js)
+
+```js
+{
+  gameState: GameState,
+  kiro: KiroState,
+  pipes: PipePair[],
+  particles: Particle[],
+  clouds: { background: Cloud[], foreground: Cloud[] },
+  score: number,
+  highScore: number,
+  popups: ScorePopup[],
+  assets: { kiroSprite, ... }
 }
 ```
 
 ---
 
-## State Machine
+## Game Loop Design
 
-```mermaid
-stateDiagram-v2
-  [*] --> Start_State : page load
+`game.js` owns the `requestAnimationFrame` loop. The loop runs every frame unconditionally; state-gated updates are skipped when not in `PLAYING` state.
 
-  Start_State --> Playing_State : Flap_Action
-  Playing_State --> Game_Over_State : collision detected
-  Game_Over_State --> Start_State : Flap_Action
+```
+function gameLoop(timestamp):
+  dt = min(timestamp - lastTime, MAX_DELTA_TIME) / 1000   // seconds
+  lastTime = timestamp
 
-  note right of Start_State
-    Physics frozen
-    Pipes not active
-    Prompt displayed
-  end note
+  if state === PLAYING:
+    physics.applyGravity(kiro, dt)
+    physics.integratePosition(kiro, dt)
+    physics.updateRotation(kiro)
+    obstacles.updateObstacles(mgr, dt)
+    obstacles.checkScoring(mgr, kiro.x, onScore)
+    obstacles.applyDifficulty(mgr, score.getScore(scoreMgr))
+    clouds.updateClouds(cloudSys, dt)
+    particles.spawnParticles(particleSys, kiro, PARTICLES_PER_FRAME)
+    particles.updateParticles(particleSys, dt)
+    if collision.checkPipeCollision(kiro, mgr.pipes) ||
+       collision.checkBoundaryCollision(kiro):
+      triggerGameOver()
 
-  note right of Playing_State
-    Physics active
-    Pipes spawning & scrolling
-    Score counting
-    Particles active
-    Music playing
-  end note
-
-  note right of Game_Over_State
-    Physics frozen
-    Pipes frozen
-    Screen shake plays
-    Overlay shown
-    Music stopped
-  end note
+  renderer.render(r, buildRenderState())
+  requestAnimationFrame(gameLoop)
 ```
 
-**Transition actions:**
+**Delta-time capping** is applied before any physics calculation, not inside individual subsystems. The cap prevents the tunnelling problem that occurs when a tab regains focus after being hidden (accumulated time could be several seconds).
 
-| Transition | Side Effects |
-|---|---|
-| START → PLAYING | Reset Kiro position, reset ObstacleManager, reset ScoreManager, start music |
-| PLAYING → GAME_OVER | Stop physics updates, freeze pipes, trigger screen shake, play `game_over.wav`, stop music |
-| GAME_OVER → START | Clear all pipes, reset score, reposition Kiro, stop shake |
+**Reset sequence** (on transition to START from GAME_OVER):
+
+1. `obstacles.resetObstacles(mgr)` — clears pipes, resets speed and gap size
+2. `score.resetScore(scoreMgr)` — current score → 0, high score retained
+3. `physics.resetKiro(kiro)` — position to `(LOGICAL_WIDTH * 0.25, LOGICAL_HEIGHT * 0.45)`, vy → 0
+4. `particles.clearParticles(particleSys)`
+5. `state = START`
 
 ---
 
-## Physics Integration
+## Physics — Semi-Implicit Euler Integration
 
-Flappy Kiro uses **semi-implicit Euler** integration. Velocity is updated before position, which provides better energy conservation than explicit Euler for spring-like systems and is standard for game physics at this scale.
-
-```
-// Per frame (dt in seconds):
-kiro.vy = kiro.vy + GRAVITY * dt          // 1. accelerate
-kiro.vy = min(kiro.vy, TERMINAL_VELOCITY)  // 2. clamp
-kiro.y  = kiro.y  + kiro.vy * dt          // 3. integrate
-```
-
-On a flap:
-```
-kiro.vy = FLAP_VELOCITY  // instantaneous velocity override (not an impulse addition)
-```
-
-`dt` is capped at `MAX_DELTA_TIME / 1000` seconds (0.1 s) before any of the above, preventing tunnelling when the browser tab re-focuses after being hidden.
-
-**Rotation mapping:**
+Each frame in PLAYING state, in order:
 
 ```
-angle = clamp(kiro.vy / TERMINAL_VELOCITY, -1, 1) * MAX_ROTATION_ANGLE
+// 1. Integrate velocity
+kiro.vy += GRAVITY * dt
+
+// 2. Clamp to terminal velocity
+kiro.vy = Math.min(kiro.vy, TERMINAL_VELOCITY)
+
+// 3. Integrate position
+kiro.y += kiro.vy * dt
+
+// 4. Update rotation (visual only, not used in collision)
+kiro.rotation = clamp(kiro.vy / TERMINAL_VELOCITY * 90, -30, 90)
 ```
 
-where `MAX_ROTATION_ANGLE` ≈ 0.5 rad (~29°). Negative `vy` → negative angle (nose up); positive `vy` → positive angle (nose down).
+**Flap** (on Flap_Action, only during PLAYING):
+
+```
+kiro.vy = FLAP_VELOCITY   // FLAP_VELOCITY is negative (upward)
+```
+
+The flap is an immediate velocity override, not an impulse added to existing velocity. This gives consistent, predictable jump height regardless of current fall speed — standard for the genre.
+
+**Delta-time cap** (applied before the above in `game.js`):
+
+```
+dt = Math.min(rawDt, MAX_DELTA_TIME / 1000)
+```
 
 ---
 
-## Collision Detection
+## Collision Algorithm
 
-The Collision_Detector uses AABB intersection for both pipe segments and canvas boundaries.
+### Circle-vs-Rectangle
 
-**Kiro's collision box** is inset by `KIRO_BBOX_SHRINK` (6 px) on each side relative to the sprite rectangle:
+Used for Kiro against each pipe segment's AABB:
 
-```
-kiro_box = {
-  x: kiro.x - kiro.width/2  + KIRO_BBOX_SHRINK,
-  y: kiro.y - kiro.height/2 + KIRO_BBOX_SHRINK,
-  w: kiro.width  - 2 * KIRO_BBOX_SHRINK,
-  h: kiro.height - 2 * KIRO_BBOX_SHRINK,
+```js
+function circleVsRect(cx, cy, radius, { left, top, right, bottom }) {
+  const closestX = Math.max(left, Math.min(cx, right));
+  const closestY = Math.max(top,  Math.min(cy, bottom));
+  const dx = cx - closestX;
+  const dy = cy - closestY;
+  return (dx * dx + dy * dy) < (radius * radius);
 }
 ```
 
-This shrink factor is a deliberate fairness design decision — pixel-perfect collision against the ghost's non-rectangular silhouette would feel unfair; a slightly smaller box matches player perception.
+The test uses strict less-than (`<`) so that a circle whose centre is exactly `radius` away from the closest rect point is not considered a collision. This produces the slightly forgiving feel characteristic of the genre.
 
-**Pipe segment boxes** use the exact rendered rectangle (no shrink).
+Each `PipePair` is tested against **both** the top and bottom pipe segment AABBs independently. A collision on either triggers game over.
 
-**Boundary tests:**
-- Top: `kiro_box.y < 0`
-- Bottom: `kiro_box.y + kiro_box.h > LOGICAL_HEIGHT - SCORE_BAR_HEIGHT`
+### Boundary Checks
 
-All collision logic is in pure functions in `collisionDetector.js` and is testable without a DOM.
+```js
+// Ceiling
+if (kiro.y - KIRO_HITBOX_RADIUS < 0) → collision
+
+// Ground (top of Score_Bar)
+if (kiro.y + KIRO_HITBOX_RADIUS > LOGICAL_HEIGHT - SCORE_BAR_HEIGHT) → collision
+```
+
+### Pipe Segment AABB Construction
+
+Given a `PipePair`:
+
+```js
+const topPipe    = { left: p.x, top: 0,
+                     right: p.x + p.width, bottom: p.gapY - p.gapSize / 2 }
+const bottomPipe = { left: p.x, top: p.gapY + p.gapSize / 2,
+                     right: p.x + p.width, bottom: LOGICAL_HEIGHT - SCORE_BAR_HEIGHT }
+```
+
+---
+
+## Rendering Pipeline
+
+The renderer draws directly to the 2D canvas context each frame in the following strict back-to-front order:
+
+### Layer Order
+
+| # | Layer | Description |
+|---|-------|-------------|
+| 1 | Background | Light-blue `fillRect` + seeded short sketch strokes for texture |
+| 2 | BG clouds | Semi-transparent overlapping ellipses, CLOUD_LAYER_BACKGROUND |
+| 3 | FG clouds | Semi-transparent overlapping ellipses, CLOUD_LAYER_FOREGROUND |
+| 4 | Pipes | Green body `fillRect` + Pipe_Cap `fillRect` + darker sketchy outline strokes |
+| 5 | Kiro | `save / translate / rotate / drawImage / restore` |
+| 6 | Particles | Small semi-transparent filled circles, alpha = `life/maxLife` |
+| 7 | Score bar | Dark `fillRect` + monospace "Score: X \| High: X" |
+| 8 | State overlays | Start prompt or game-over panel (semi-transparent backdrop + text) |
+| 9 | Screen shake | `ctx.translate(shakeX, shakeY)` applied around the full draw pass |
+| 10 | Score popups | "+1" floating text, fades over `SCORE_POPUP_DURATION` |
+| 11 | Difficulty flash | Brief full-canvas colour overlay at low alpha, decays each frame |
+
+### Screen Shake Implementation
+
+Screen shake wraps the entire draw pass (layers 1–8) in a translated context:
+
+```js
+if (shakeRemaining > 0) {
+  const magnitude = SCREEN_SHAKE_MAGNITUDE * (shakeRemaining / SCREEN_SHAKE_DURATION);
+  ctx.save();
+  ctx.translate(
+    (Math.random() * 2 - 1) * magnitude,
+    (Math.random() * 2 - 1) * magnitude
+  );
+}
+// ... draw everything ...
+if (shakeRemaining > 0) {
+  ctx.restore();
+  shakeRemaining -= dt * 1000;
+}
+```
+
+### Canvas Scaling
+
+The canvas is kept at `480×640` internal pixels. On each resize event:
+
+```js
+function resizeCanvas() {
+  const scale = Math.min(
+    window.innerWidth  / LOGICAL_WIDTH,
+    window.innerHeight / LOGICAL_HEIGHT
+  );
+  canvas.style.width  = (LOGICAL_WIDTH  * scale) + 'px';
+  canvas.style.height = (LOGICAL_HEIGHT * scale) + 'px';
+}
+```
+
+CSS centres the canvas:
+
+```css
+body { display: flex; justify-content: center; align-items: center;
+       height: 100vh; margin: 0; background: #000; }
+canvas { display: block; image-rendering: pixelated; }
+```
 
 ---
 
 ## Parallax Cloud System
 
-Two named layers scroll at different speeds to create depth:
+Each cloud stores a list of blobs (relative offsets + radii) generated at construction time, giving each cloud an irregular hand-drawn silhouette:
 
-| Layer | Speed | Alpha range |
-|---|---|---|
-| CLOUD_LAYER_BACKGROUND | 20 px/s | 0.30 – 0.50 |
-| CLOUD_LAYER_FOREGROUND | 50 px/s | 0.45 – 0.65 |
+```js
+// On spawn
+const blobs = Array.from({ length: 3 + Math.floor(Math.random() * 3) }, () => ({
+  dx: (Math.random() - 0.5) * 40,
+  dy: (Math.random() - 0.5) * 15,
+  rx: 20 + Math.random() * 25,
+  ry: 12 + Math.random() * 12
+}));
+```
 
-Both speeds satisfy `CLOUD_SPEED_BACKGROUND < CLOUD_SPEED_FOREGROUND < PIPE_SPEED_INITIAL (200)`.
+**Update loop** (per cloud, per frame):
 
-**Wrap-around logic:** Each frame, if `cloud.x + cloud.width < 0`, the cloud is repositioned to a random `x` in the range `[LOGICAL_WIDTH, LOGICAL_WIDTH + 200]` with a new random `y`, `alpha`, and blob layout. This prevents a visible "teleport wall" of clouds appearing simultaneously.
+```js
+cloud.x -= cloud.speed * dt;
+if (cloud.x + maxBlobExtent(cloud) < 0) {
+  cloud.x = LOGICAL_WIDTH + Math.random() * 100;
+  cloud.y = Math.random() * (LOGICAL_HEIGHT * 0.6);  // upper 60% of playfield
+}
+```
 
-Clouds are pre-seeded at game init with staggered x positions so the canvas is never empty.
-
-Each cloud shape is rendered as 3–5 overlapping ellipses with randomised radii stored in `blobs[]`. The blobs are computed once at spawn and reused every frame.
+Background clouds initialise spread across the canvas at construction so there is no empty-sky frame on game start.
 
 ---
 
 ## Particle System
 
-The particle system uses an **object pool** of size `PARTICLE_COUNT_MAX` to avoid per-frame allocations.
+Uses a fixed pool of `N = CLOUD_COUNT_BACKGROUND + CLOUD_COUNT_FOREGROUND + 100` particles (the constant `PARTICLE_POOL_SIZE` is derived in `particles.js` from config values, targeting a comfortable upper bound).
 
-**Spawn (per frame in Playing_State, 1–2 particles):**
-
-```js
-particle.active = true;
-particle.x = kiro.x + randomOffset(-4, 4);
-particle.y = kiro.y + randomOffset(-4, 4);
-particle.vx = randomFloat(-30, -10);       // slight left drift
-particle.vy = kiro.vy * 0.2 + randomFloat(-20, 20); // inherit fraction of Kiro's vertical motion
-particle.life = particle.maxLife = PARTICLE_LIFETIME;
-particle.size = randomFloat(2, 5);
-```
-
-**Update (per particle per frame):**
+**Spawn** (called `PARTICLES_PER_FRAME` times per frame in PLAYING state):
 
 ```js
-particle.x += particle.vx * dt;
-particle.y += particle.vy * dt;
-particle.life -= dt * 1000;
-if (particle.life <= 0) particle.active = false;
-```
-
-**Render:** Each active particle is drawn as a small filled circle with `alpha = particle.life / particle.maxLife`, consistent with the semi-transparent sketchy aesthetic.
-
----
-
-## Screen Shake
-
-Screen shake is applied as a canvas transform offset during the `SHAKE_DURATION` (350 ms) following a collision.
-
-```js
-// In renderer.render(), after applying scale/letterbox:
-if (shake.active) {
-  const t = shake.remaining / SHAKE_DURATION;          // 1→0 decay
-  const mag = SHAKE_MAGNITUDE * t;
-  ctx.translate(
-    randomFloat(-mag, mag),
-    randomFloat(-mag, mag)
-  );
-  shake.remaining -= dt;
-  if (shake.remaining <= 0) shake.active = false;
+function spawnParticle(sys, kiro) {
+  const slot = sys.pool.find(p => p.life <= 0);
+  if (!slot) return;   // pool exhausted, skip silently
+  slot.x      = kiro.x + (Math.random() - 0.5) * 8;
+  slot.y      = kiro.y + (Math.random() - 0.5) * 8;
+  slot.vx     = -PARTICLE_SPEED + (Math.random() - 0.5) * 40;
+  slot.vy     = kiro.vy * 0.3 + (Math.random() - 0.5) * 40;
+  slot.life   = PARTICLE_LIFETIME;
+  slot.maxLife= PARTICLE_LIFETIME;
+  slot.size   = 2 + Math.random() * 3;
+  slot.color  = `hsl(${200 + Math.random() * 60}, 80%, 80%)`;
 }
 ```
 
-The shake offset is recalculated every frame (true random jitter), creating a rattling effect that decays as `remaining` approaches 0. The game-over overlay is drawn *after* the shake transform so it appears stable on-screen.
+**Update** each frame: `particle.life -= dt * 1000`. Particles with `life <= 0` are skipped by the renderer.
 
 ---
 
-## Score Pop-up
-
-A `ScorePopup` object is created each time the score increments:
+## Audio Design
 
 ```js
-popup = { x: kiro.x, y: LOGICAL_HEIGHT - SCORE_BAR_HEIGHT - 20, life: SCORE_POPUP_DURATION };
-```
-
-Each frame:
-```js
-popup.y -= 40 * dt;          // float upward
-popup.life -= dt * 1000;
-alpha = popup.life / SCORE_POPUP_DURATION;
-ctx.globalAlpha = alpha;
-ctx.fillText('+1', popup.x, popup.y);
-ctx.globalAlpha = 1;
-```
-
-Multiple pop-ups can be active simultaneously (e.g., fast scoring near max difficulty).
-
----
-
-## Audio
-
-Audio uses the **`HTMLAudioElement` clone-for-overlap** pattern, which requires no Web Audio API and works without a user gesture after the first interaction has already occurred:
-
-```js
-function playSound(audioEl) {
-  if (!audioEl) return;  // null-safe: asset may have failed to load
-  const clone = audioEl.cloneNode(true);
-  clone.play().catch(() => {});  // swallow autoplay policy errors silently
-}
-```
-
-`game_over.wav` is played as a single instance (no overlap needed). `jump.wav` is cloned on each flap. The scoring sound reuses `jump.wav` with `clone.playbackRate = 1.4` for a distinct higher pitch.
-
-Background music (when the asset is present) uses a single `<audio loop>` element managed by `AudioManager.startMusic()` / `stopMusic()`.
-
----
-
-## localStorage Persistence
-
-```js
-const HS_KEY = 'flappyKiroHigh';
-
-// Read on init
-const stored = localStorage.getItem(HS_KEY);
-this.highScore = stored ? parseInt(stored, 10) : 0;
-
-// Write when beaten
-if (this.score > this.highScore) {
-  this.highScore = this.score;
+// Overlapping sounds (jump plays multiple times before previous ends)
+function playJump(mgr) {
   try {
-    localStorage.setItem(HS_KEY, String(this.highScore));
-  } catch (e) {
-    // Quota exceeded or private-browsing restriction — silently continue
+    if (!mgr.jumpSound) return;
+    mgr.jumpSound.cloneNode().play();
+  } catch (e) { /* autoplay blocked or asset missing */ }
+}
+
+// One-shot sounds
+function playGameOver(mgr) {
+  try {
+    if (!mgr.gameOverSound) return;
+    mgr.gameOverSound.currentTime = 0;
+    mgr.gameOverSound.play();
+  } catch (e) {}
+}
+
+// Background music loop
+function startMusic(mgr) {
+  try {
+    if (!mgr.music) return;
+    mgr.music.loop = true;
+    mgr.music.play();
+  } catch (e) {}
+}
+function stopMusic(mgr) {
+  try { mgr.music?.pause(); } catch (e) {}
+}
+```
+
+Score sound reuses `jump.wav` at default pitch (no distinct asset required per Requirement 9.2).
+
+---
+
+## Scoring Detection
+
+Scoring is detected once per pipe pair. Each frame in PLAYING state:
+
+```js
+for (const pipe of mgr.pipes) {
+  if (!pipe.scored && kiro.x > pipe.x + pipe.width / 2) {
+    pipe.scored = true;
+    score.incrementScore(scoreMgr);
+    audio.playScore(audioMgr);
+    renderer.addScorePopup(r, kiro.x, kiro.y - 30);
   }
 }
 ```
 
-The `try/catch` around `setItem` handles Safari Private Browsing where `localStorage` is available but throws on writes.
+The `scored` flag is set on the `PipePair` object so the check fires exactly once per pair regardless of frame rate.
+
+---
+
+## Progressive Difficulty
+
+`applyDifficulty` is called each frame after scoring. It compares the current score against `DIFFICULTY_THRESHOLDS`:
+
+```js
+function applyDifficulty(mgr, score) {
+  while (mgr.nextDifficultyIndex < DIFFICULTY_THRESHOLDS.length &&
+         score >= DIFFICULTY_THRESHOLDS[mgr.nextDifficultyIndex]) {
+    mgr.currentPipeSpeed = Math.min(mgr.currentPipeSpeed + PIPE_SPEED_INCREMENT, MAX_PIPE_SPEED);
+    mgr.currentGapSize   = Math.max(mgr.currentGapSize   - GAP_SIZE_DECREMENT,   MIN_GAP_SIZE);
+    mgr.nextDifficultyIndex++;
+    return true;  // signal to renderer to trigger difficulty flash
+  }
+  return false;
+}
+```
+
+Returning `true` signals `game.js` to call `renderer.triggerDifficultyFlash()`.
 
 ---
 
 ## Error Handling
 
-| Scenario | Handling |
+| Failure Mode | Handling |
 |---|---|
-| Asset image fails to load | `console.error` the URL; `assets.ghosty = null`; renderer skips `drawImage`, draws a fallback white rectangle |
-| Asset audio fails to load | `console.error`; `assets.jump = null`; AudioManager no-ops on null checks |
-| `localStorage` unavailable (read) | `catch` → default `highScore = 0` |
-| `localStorage` full (write) | `catch` → silently continue, in-memory value still correct |
-| `requestAnimationFrame` large gap (tab hidden) | `dt` capped at `MAX_DELTA_TIME`; no tunnelling |
-| Transition to invalid state | `StateMachine.transition()` throws `Error`; caught in main loop, logged |
+| `config.json` absent or malformed | `config.js` throws; `asset_loader` catches, logs, halts init |
+| Image asset fails to load | `assets.js` logs `console.error`; sprite draws are null-guarded (Kiro invisible but game runs) |
+| Audio asset fails to load | `assets.js` logs `console.error`; all audio calls null-guard |
+| Browser autoplay policy blocks audio | All `audio.play()` calls wrapped in `try/catch` |
+| `localStorage` unavailable | `score.js` wraps all read/write in `try/catch`; high score lives in memory only |
+| Viewport resize during play | `resizeCanvas()` recalculates CSS scale only; no game state reset |
 
 ---
 
 ## Testing Strategy
 
-### Unit Tests (example-based)
+### Unit Tests
 
-- Physics pure functions: `applyGravity`, `applyFlap`, `integratePosition`, `computeRotation`
-- Collision detection: `aabbOverlap`, `testKiroPipes`, `testKiroBoundaries`
-- Score logic: increment, high score update, localStorage read/write
-- State machine: valid transitions succeed, invalid transitions throw
-- Obstacle spawn/despawn: gap centre clamp, pipe removal at left edge
+Unit tests cover specific examples and edge cases for pure functions:
 
-### Property-Based Tests
+- `circleVsRect`: centre inside rect, centre outside, centre on edge, zero-radius circle
+- `applyGravity`: known dt and initial vy produce expected result
+- `applyFlap`: vy is always set to exactly `FLAP_VELOCITY` regardless of prior state
+- `applyDifficulty`: score below threshold makes no change; score at threshold applies change once
+- `resetObstacles`: pipe array is empty after reset; speed and gap size return to initial values
+- `incrementScore` / `resetScore`: correct values; high score only updates when beaten
+- `checkBoundaryCollision`: known positions at and around the ceiling/ground boundaries
 
-See **Correctness Properties** section below. A property-based testing library (e.g., [fast-check](https://github.com/dubzzz/fast-check) for JavaScript) will be used. Each property test runs a minimum of **100 iterations**.
+### Property-Based Testing
 
-Tag format for each property test:
+The project uses [fast-check](https://github.com/dubzzz/fast-check) for property-based tests. Each property test runs a minimum of **100 iterations**.
+
+Each test is tagged with a comment identifying the design property it validates:
 
 ```
-// Feature: flappy-kiro, Property N: <property text>
+// Feature: flappy-kiro, Property N: <property_text>
 ```
 
-### Integration / Smoke Tests
-
-- Full game loop renders one frame without throwing (smoke test).
-- `localStorage` high score round-trip in a real browser environment.
-- Asset loading with a missing file produces a console error and does not crash.
-
-### What is NOT property-tested
-
-- Canvas rendering output (visual regression or snapshot approach instead).
-- Audio playback (mock-based unit tests asserting `.play()` was called).
-- `localStorage` persistence (example-based integration test).
-
+**PBT applicability assessment**: Flappy Kiro contains a substantial pure-logic layer (physics integration, collision geometry, scoring logic, difficulty progression, cloud wrapping) where input variation meaningfully exercises edge cases that example tests would miss. PBT is appropriate for these subsystems. UI rendering, audio triggering, and asset loading are excluded from PBT.
 
 ---
 
@@ -703,190 +689,68 @@ Tag format for each property test:
 
 *A property is a characteristic or behavior that should hold true across all valid executions of a system — essentially, a formal statement about what the system should do. Properties serve as the bridge between human-readable specifications and machine-verifiable correctness guarantees.*
 
-Property-based testing is appropriate for Flappy Kiro because its core logic (physics, collision, scoring, obstacle management) consists of pure functions whose correctness holds universally across a wide input space. A library such as [fast-check](https://github.com/dubzzz/fast-check) will be used. Each property test runs a minimum of **100 iterations**.
+### Property 1: Terminal velocity is an absolute upper bound on downward speed
 
-Tag format:
-```
-// Feature: flappy-kiro, Property N: <property text>
-```
+*For any* initial vertical velocity and any sequence of delta-time values (each in the range (0, MAX_DELTA_TIME/1000]), after applying `applyGravity` and clamping, `kiro.vy` shall never exceed `TERMINAL_VELOCITY`.
 
----
+**Validates: Requirements 2.6, 2.8, 11.3**
 
-### Property 1: Viewport scale preserves aspect ratio
+### Property 2: Position changes only through velocity integration (no teleportation)
 
-*For any* browser viewport width and height (both positive), the scale factor computed by the Renderer SHALL produce a canvas that fits within the viewport and preserves the 480:640 aspect ratio (i.e., `scaledWidth / scaledHeight ≈ 480 / 640` and `scaledWidth ≤ viewportWidth` and `scaledHeight ≤ viewportHeight`).
-
-**Validates: Requirements 1.7**
-
----
-
-### Property 2: Gravity integration is exact
-
-*For any* initial vertical velocity `vy` and any valid delta time `dt` (0 < dt ≤ MAX_DELTA_TIME ms), after one call to `applyGravity(kiro, dt)`, the resulting velocity SHALL equal `vy + GRAVITY * (dt / 1000)` before terminal-velocity clamping.
-
-**Validates: Requirements 2.4**
-
----
-
-### Property 3: Terminal velocity is never exceeded
-
-*For any* initial velocity `vy` (including values already above TERMINAL_VELOCITY) and any valid `dt`, after one physics step (gravity + clamp), the resulting `kiro.vy` SHALL satisfy `kiro.vy ≤ TERMINAL_VELOCITY`.
-
-**Validates: Requirements 2.6**
-
----
-
-### Property 4: Position integration is exact
-
-*For any* position `y`, velocity `vy`, and valid `dt`, after one call to `integratePosition(kiro, dt)`, the resulting `kiro.y` SHALL equal `y + vy * (dt / 1000)`. Position changes ONLY via this integration (no teleportation).
+*For any* `KiroState` and any valid `dt`, `kiro.y` after `integratePosition(kiro, dt)` shall equal the original `kiro.y + kiro.vy * dt` exactly (within floating-point precision). There is no path by which `kiro.y` changes by an amount other than `vy * dt`.
 
 **Validates: Requirements 2.7, 2.9**
 
----
+### Property 3: Flap unconditionally overrides vertical velocity
 
-### Property 5: Delta-time cap prevents physics blow-up
-
-*For any* elapsed time `rawDt` (including arbitrarily large values simulating tab-hidden scenarios), the `dt` value used in physics SHALL satisfy `dt ≤ MAX_DELTA_TIME`. The resulting position delta SHALL never exceed `TERMINAL_VELOCITY * (MAX_DELTA_TIME / 1000)` pixels in a single frame.
-
-**Validates: Requirements 2.8, 11.3, 11.4**
-
----
-
-### Property 6: Flap overrides velocity unconditionally
-
-*For any* initial `kiro.vy` (positive, negative, or zero), after `applyFlap(kiro)`, the resulting `kiro.vy` SHALL equal exactly `FLAP_VELOCITY`, regardless of the previous value.
+*For any* prior `kiro.vy` value (including values beyond `TERMINAL_VELOCITY`, during a fall, or mid-flap), after `applyFlap(kiro)`, `kiro.vy` shall equal exactly `FLAP_VELOCITY`.
 
 **Validates: Requirements 2.5**
 
----
+### Property 4: Circle-vs-rectangle collision boundary correctness
 
-### Property 7: Sprite rotation direction matches velocity sign
+*For any* rectangle and any point whose Euclidean distance from the closest point on that rectangle is strictly greater than or equal to `KIRO_HITBOX_RADIUS`, `circleVsRect` shall return `false`. *For any* point whose distance is strictly less than `KIRO_HITBOX_RADIUS`, `circleVsRect` shall return `true`.
 
-*For any* vertical velocity `vy`, `computeRotation(vy)` SHALL return a value with the same sign as `vy` (negative → nose-up; positive → nose-down), and the absolute value SHALL be bounded by `MAX_ROTATION_ANGLE`.
+**Validates: Requirements 5.3, 5.4**
 
-**Validates: Requirements 2.10**
+### Property 5: Boundary collision detects all out-of-bounds positions
 
----
+*For any* `kiro.y` such that `kiro.y - KIRO_HITBOX_RADIUS < 0` (ceiling) or `kiro.y + KIRO_HITBOX_RADIUS > LOGICAL_HEIGHT - SCORE_BAR_HEIGHT` (ground), `checkBoundaryCollision` shall return `true`. *For any* `kiro.y` strictly within bounds, it shall return `false`.
 
-### Property 8: Input in non-Playing states does not mutate physics
+**Validates: Requirements 5.5, 5.6**
 
-*For any* flap event received while the State_Machine is in Start_State or Game_Over_State, Kiro's `vy` SHALL remain unchanged after the event is processed.
+### Property 6: Score is strictly monotonically non-decreasing during play
 
-**Validates: Requirements 3.6**
+*For any* sequence of game frames during PLAYING state, the score returned by `getScore` shall never decrease. Score can only stay the same or increase by 1 per pipe passed.
 
----
+**Validates: Requirements 6.1, 6.4**
 
-### Property 9: Held key does not produce multiple flaps
+### Property 7: State machine only permits defined transitions
 
-*For any* sequence of keydown events for the same key code without an intervening keyup, the Input_Handler SHALL dispatch at most one Flap_Action for that unbroken hold sequence.
+*For any* current game state and any input event, the resulting state shall be one of: `start → playing` (on flap), `playing → game-over` (on collision), `game-over → start` (on flap). All other (`state`, `event`) pairs shall leave the state unchanged.
 
-**Validates: Requirements 3.3**
+**Validates: Requirement 10.6**
 
----
+### Property 8: Difficulty values are bounded by their caps
 
-### Property 10: Pipe gap is always within safe spawn bounds
+*For any* sequence of score threshold crossings, `currentPipeSpeed` shall never exceed `MAX_PIPE_SPEED` and `currentGapSize` shall never fall below `MIN_GAP_SIZE`.
 
-*For any* spawned PipePair, the gap vertical centre `gapY` SHALL satisfy:
-- `gapY - gapSize / 2 ≥ PIPE_CAP_HEIGHT` (gap top clears the canvas top)
-- `gapY + gapSize / 2 ≤ LOGICAL_HEIGHT - SCORE_BAR_HEIGHT - PIPE_CAP_HEIGHT` (gap bottom clears the Score_Bar)
+**Validates: Requirements 4.11, 4.12**
 
-*For all* randomly generated spawn positions.
+### Property 9: Cloud speed ordering invariants hold at all times
 
-**Validates: Requirements 4.7**
+*For any* `CloudSystem` configuration, `CLOUD_SPEED_BACKGROUND < CLOUD_SPEED_FOREGROUND < initial PIPE_SPEED` shall hold. Additionally, after any number of `updateClouds` calls, every cloud's `x` position shall be such that it is either visible on screen or positioned just beyond the right edge (ready to enter from the right) — no cloud shall be permanently lost off the left edge.
 
----
+**Validates: Requirements 8.4, 8.5, 8.8**
 
-### Property 11: Pipe movement is proportional to speed and dt
+### Property 10: Pipe gap centre is always within the legal spawn range
 
-*For any* pipe at position `x`, pipe speed `s`, and valid `dt`, after one `obstacleManager.update(dt)` call, the pipe's new `x` SHALL equal `x - s * (dt / 1000)`.
+*For any* newly spawned `PipePair`, `gapY` shall be at least `PIPE_CAP_HEIGHT + gapSize/2` pixels from the top of the canvas and at least `PIPE_CAP_HEIGHT + gapSize/2` pixels from the top of the Score_Bar.
 
-**Validates: Requirements 4.8**
+**Validates: Requirement 4.7**
 
----
+### Property 11: Delta-time cap prevents large physics steps
 
-### Property 12: PIPE_SPEED never exceeds MAX_PIPE_SPEED
+*For any* raw elapsed time value (including very large values simulating tab-switch resume), the `dt` value passed to any physics or movement function shall never exceed `MAX_DELTA_TIME / 1000` seconds.
 
-*For any* starting pipe speed and any number of difficulty threshold crossings, the resulting `pipeSpeed` value tracked by the Obstacle_Manager SHALL always satisfy `pipeSpeed ≤ MAX_PIPE_SPEED`.
-
-**Validates: Requirements 4.11**
-
----
-
-### Property 13: GAP_SIZE never falls below MIN_GAP_SIZE
-
-*For any* starting gap size and any number of difficulty threshold crossings, the resulting `gapSize` value tracked by the Obstacle_Manager SHALL always satisfy `gapSize ≥ MIN_GAP_SIZE`.
-
-**Validates: Requirements 4.12**
-
----
-
-### Property 14: AABB overlap is symmetric and geometrically correct
-
-*For any* two rectangles `a` and `b`, `aabbOverlap(a, b)` SHALL return true if and only if they geometrically intersect (non-zero intersection area), and the result SHALL be symmetric: `aabbOverlap(a, b) === aabbOverlap(b, a)`.
-
-**Validates: Requirements 5.1, 5.2**
-
----
-
-### Property 15: Score is strictly monotonically non-decreasing during play
-
-*For any* sequence of `checkPassedPipes` calls during Playing_State, the current score SHALL never decrease. Each Pipe_Pair SHALL be scored at most once (the `scored` flag prevents double-counting).
-
-**Validates: Requirements 6.1**
-
----
-
-### Property 16: High score is always ≥ current score
-
-*For any* sequence of score increments, the high score SHALL always satisfy `highScore ≥ score`. After each increment, if `score > highScore`, then `highScore` is updated to equal `score` immediately.
-
-**Validates: Requirements 6.4**
-
----
-
-### Property 17: Score bar text contains current score and high score values
-
-*For any* integer `score` and `highScore` (both ≥ 0), the rendered Score_Bar text SHALL contain the substring `"Score: " + score` and `"High: " + highScore`.
-
-**Validates: Requirements 6.5**
-
----
-
-### Property 18: Cloud movement is proportional to layer speed and dt
-
-*For any* cloud at position `x`, layer speed `s`, and valid `dt`, after one `cloudSystem.update(dt)` call, the cloud's new `x` SHALL equal `x - s * (dt / 1000)`.
-
-**Validates: Requirements 8.6, 8.7**
-
----
-
-### Property 19: Off-screen clouds are repositioned beyond the right edge
-
-*For any* cloud where `x + width < 0` after a movement update, the cloud SHALL be repositioned such that its new `x ≥ LOGICAL_WIDTH`.
-
-**Validates: Requirements 8.8**
-
----
-
-### Property 20: Particle positions start near Kiro
-
-*For any* `spawn(kiroX, kiroY, kiroVy)` call, the spawned particle's initial `x` and `y` SHALL each be within 10 pixels of the corresponding Kiro coordinate.
-
-**Validates: Requirements 9.8**
-
----
-
-### Property 21: Particles become inactive after their lifetime elapses
-
-*For any* particle with `maxLife` milliseconds, after a total elapsed time of `≥ maxLife` ms has been passed to `particleSystem.update(dt)` in one or more calls, the particle SHALL be marked `active = false`.
-
-**Validates: Requirements 9.10**
-
----
-
-### Property 22: State machine rejects all undefined transitions
-
-*For any* (fromState, toState) pair that is NOT one of `(Start → Playing)`, `(Playing → GameOver)`, `(GameOver → Start)`, calling `stateMachine.transition(toState)` SHALL throw an error (or return a failure) without mutating the current state.
-
-**Validates: Requirements 10.6**
-
+**Validates: Requirements 2.8, 11.3, 11.4**
