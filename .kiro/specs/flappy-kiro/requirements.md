@@ -15,7 +15,7 @@ Flappy Kiro is a browser-based retro endless scroller game implemented entirely 
 - **Physics_Engine**: The subsystem that applies gravity, velocity, and delta-time integration to Kiro's position each frame.
 - **Input_Handler**: The subsystem that captures keyboard, mouse, and touch events and translates them into game actions.
 - **Obstacle_Manager**: The subsystem responsible for spawning, scrolling, and despawning pipe pairs.
-- **Collision_Detector**: The subsystem that performs AABB intersection tests between Kiro and active obstacles or boundaries.
+- **Collision_Detector**: The subsystem that performs circle-vs-rectangle intersection tests between Kiro and active pipe segments, and Y-coordinate boundary checks against Kiro's circle centre for ceiling and ground detection.
 - **Score_Manager**: The subsystem that tracks the current score, high score, and persistence via localStorage.
 - **Audio_Manager**: The subsystem that loads and plays sound effects and background music.
 - **Particle_System**: The subsystem that spawns, updates, and despaws particle trail effects attached to Kiro.
@@ -39,6 +39,7 @@ Flappy Kiro is a browser-based retro endless scroller game implemented entirely 
 - **CLOUD_SPEED_BACKGROUND**: The horizontal scroll speed (in pixels per second) of CLOUD_LAYER_BACKGROUND; must be less than CLOUD_SPEED_FOREGROUND.
 - **CLOUD_SPEED_FOREGROUND**: The horizontal scroll speed (in pixels per second) of CLOUD_LAYER_FOREGROUND; must be less than PIPE_SPEED's initial value.
 - **MAX_DELTA_TIME**: The maximum elapsed time (100 ms) the Physics_Engine will accept per frame to prevent tunnelling when the tab regains focus.
+- **KIRO_HITBOX_RADIUS**: The radius in pixels of Kiro's circular collision shape, intentionally set smaller than the visible sprite to provide a forgiving "inner circle" feel; defined as a named constant in `config.json`.
 
 ### Game States
 
@@ -51,8 +52,9 @@ Flappy Kiro is a browser-based retro endless scroller game implemented entirely 
 - **Kiro**: The player-controlled white ghost character rendered using the sprite at `assets/ghosty.png`.
 - **Pipe_Pair**: A single obstacle consisting of a top pipe segment and a bottom pipe segment with a GAP_SIZE vertical opening between them.
 - **Pipe_Cap**: The wider rectangular block drawn at the gap-facing end of each pipe segment to match the retro style.
-- **AABB**: Axis-Aligned Bounding Box; the rectangular collision shape used for Kiro and each pipe segment.
+- **AABB**: Axis-Aligned Bounding Box; the rectangular collision shape used for pipe segments only.
 - **Flap_Action**: The input event (spacebar press, left mouse click, or touch tap) that triggers FLAP_VELOCITY on Kiro.
+- **Circle_Hitbox**: The circular collision shape used exclusively for Kiro, defined by Kiro's centre point and KIRO_HITBOX_RADIUS. This shape is smaller than the visible sprite bounds to give a forgiving feel.
 - **Score_Bar**: The dark rectangular strip at the bottom of the canvas displaying "Score: X | High: X".
 - **Canvas**: The HTML5 `<canvas>` element used as the sole rendering surface for the game.
 - **Logical_Resolution**: The fixed internal coordinate space of 480×640 pixels used by all game logic.
@@ -143,12 +145,30 @@ Flappy Kiro is a browser-based retro endless scroller game implemented entirely 
 
 #### Acceptance Criteria
 
-1. THE Collision_Detector SHALL use AABB intersection to test Kiro's bounding box against the bounding box of every active pipe segment each frame.
-2. THE Collision_Detector SHALL test Kiro's bounding box against the top boundary (y = 0) and the top boundary of the Score_Bar each frame.
-3. WHEN an AABB intersection is detected between Kiro and any pipe segment or boundary, THE Collision_Detector SHALL notify the State_Machine to transition to Game_Over_State within the same frame.
-4. WHEN the State_Machine transitions to Game_Over_State, THE Physics_Engine SHALL cease all velocity and position updates for Kiro.
-5. WHEN the State_Machine transitions to Game_Over_State, THE Obstacle_Manager SHALL cease all pipe movement.
-6. WHEN the State_Machine transitions to Game_Over_State, THE Renderer SHALL display a game-over overlay showing the final score and high score.
+**Kiro's Collision Shape**
+
+1. THE Collision_Detector SHALL represent Kiro's collision shape as a Circle_Hitbox defined by Kiro's centre point and KIRO_HITBOX_RADIUS; THE Collision_Detector SHALL NOT use an AABB for Kiro.
+2. KIRO_HITBOX_RADIUS SHALL be set to a value strictly less than half of Kiro's rendered sprite width and strictly less than half of Kiro's rendered sprite height, ensuring the Circle_Hitbox lies entirely within the visible sprite bounds.
+
+**Pipe Collision — Circle vs Rectangle**
+
+3. EACH frame, WHILE in Playing_State, THE Collision_Detector SHALL test Kiro's Circle_Hitbox against the AABB of every active pipe segment using a circle-vs-rectangle intersection algorithm defined as follows:
+   - Compute the closest point on the pipe segment's AABB to Kiro's centre by clamping Kiro's centre x-coordinate to the range [rect.left, rect.right] and Kiro's centre y-coordinate to the range [rect.top, rect.bottom].
+   - Compute the Euclidean distance from Kiro's centre to that closest point.
+   - A collision is detected IF that distance is less than KIRO_HITBOX_RADIUS.
+4. THE Collision_Detector SHALL apply the circle-vs-rectangle test to both the top pipe segment AABB and the bottom pipe segment AABB of each Pipe_Pair independently.
+
+**Boundary Collision — Y-Coordinate Check**
+
+5. EACH frame, WHILE in Playing_State, THE Collision_Detector SHALL detect a ceiling collision WHEN Kiro's centre y-coordinate minus KIRO_HITBOX_RADIUS is less than 0.
+6. EACH frame, WHILE in Playing_State, THE Collision_Detector SHALL detect a ground collision WHEN Kiro's centre y-coordinate plus KIRO_HITBOX_RADIUS is greater than the y-coordinate of the top edge of the Score_Bar.
+
+**Game Over Transition**
+
+7. WHEN the Collision_Detector detects a collision with any pipe segment or boundary, THE Collision_Detector SHALL notify the State_Machine to transition to Game_Over_State within the same frame.
+8. WHEN the State_Machine transitions to Game_Over_State, THE Physics_Engine SHALL cease all velocity and position updates for Kiro.
+9. WHEN the State_Machine transitions to Game_Over_State, THE Obstacle_Manager SHALL cease all pipe movement.
+10. WHEN the State_Machine transitions to Game_Over_State, THE Renderer SHALL display a game-over overlay showing the final score and high score.
 
 ---
 
@@ -264,3 +284,16 @@ Flappy Kiro is a browser-based retro endless scroller game implemented entirely 
 3. THE Physics_Engine SHALL cap Delta_Time at MAX_DELTA_TIME (100 ms) before using it in any physics calculation, as defined in Requirement 2.
 4. WHEN the browser tab regains focus after being hidden, THE Physics_Engine SHALL apply the capped MAX_DELTA_TIME for the first resumed frame rather than the full accumulated elapsed time.
 5. THE Game loop SHALL complete all update and render steps within a single `requestAnimationFrame` callback without spawning additional asynchronous work per frame.
+
+---
+
+### Requirement 12: Named Constants Configuration
+
+**User Story:** As a developer, I want all numerical tuning constants defined in a single data file and re-exported through a dedicated module, so that game behaviour can be adjusted without touching game logic code.
+
+#### Acceptance Criteria
+
+1. THE Game SHALL define all named numerical constants (including but not limited to GRAVITY, FLAP_VELOCITY, TERMINAL_VELOCITY, PIPE_SPEED, PIPE_SPEED_INCREMENT, MAX_PIPE_SPEED, PIPE_SPACING, GAP_SIZE, MIN_GAP_SIZE, CLOUD_SPEED_BACKGROUND, CLOUD_SPEED_FOREGROUND, MAX_DELTA_TIME, and KIRO_HITBOX_RADIUS) in a single `config.json` data file at the project root.
+2. THE Game SHALL provide a `config.js` module that loads `config.json` at startup and re-exports each constant as a named export.
+3. WHEN any game logic module requires a named constant, THE module SHALL import it from `config.js`; no raw numeric literal that represents a tunable game parameter SHALL appear directly in any game logic module.
+4. IF `config.json` is absent or malformed at startup, THEN THE Asset_Loader SHALL log a descriptive error to the browser console and halt game initialisation rather than proceeding with undefined constants.
