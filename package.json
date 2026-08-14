@@ -1,0 +1,12 @@
+{
+  "name": "flappy-kiro",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "fast-check": "^4.3.0",
+    "vitest": "^3.2.4"
+  }
+}
